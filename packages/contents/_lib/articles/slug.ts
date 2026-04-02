@@ -1,9 +1,11 @@
 import { teams } from "@repo/contents/_data/team";
-import { getContentsMetadata } from "@repo/contents/_lib/metadata";
-import { formatContentDateISO } from "@repo/contents/_shared/date";
+import { getMDXSlugsForLocale } from "@repo/contents/_lib/cache";
 import type { ArticleCategory } from "@repo/contents/_types/articles/category";
-import type { Article } from "@repo/contents/_types/content";
-import { Effect } from "effect";
+import {
+  type Article,
+  ContentMetadataSchema,
+} from "@repo/contents/_types/content";
+import { formatISO } from "date-fns";
 import type { Locale } from "next-intl";
 
 /**
@@ -18,22 +20,22 @@ export function getSlugPath(category: ArticleCategory, slug: string) {
 }
 
 /**
- * Loads article summaries for one category and sorts them newest-first.
+ * Loads all articles in a category and sorts them newest-first.
  *
- * Metadata is read through the metadata-only listing path so category pages do
- * not import every article MDX module just to render article cards.
+ * Metadata is imported directly from MDX modules while the cache is used to
+ * discover available article slugs for the requested locale.
  *
  * @param category - Article category slug
  * @param locale - Locale to read article metadata for
- * @returns Article card summaries with metadata and official-author status
+ * @returns Article summaries with metadata and official-author status
  *
  * @example
  * ```ts
- * const articles = await getArticleSummaries("politics", "en");
+ * const articles = await getArticles("politics", "en");
  * // Returns: [{ title, description, date, slug, official }, ...]
  * ```
  */
-export async function getArticleSummaries(
+export async function getArticles(
   category: ArticleCategory,
   locale: Locale
 ): Promise<Article[]> {
@@ -46,48 +48,48 @@ export async function getArticleSummaries(
     return [];
   }
 
+  // Get all article directories under the specified category using cache
+  const allSlugs = getMDXSlugsForLocale(locale);
   const categoryPrefix = `articles/${categoryName}/`;
 
-  return await Effect.runPromise(
-    getContentsMetadata({
-      locale,
-      basePath: categoryPrefix,
-    }).pipe(
-      Effect.map((entries) => {
-        const articlesBySlug = new Map<string, Article>();
+  const slugs = allSlugs
+    .filter((slug: string) => slug.startsWith(categoryPrefix))
+    .map((slug: string) => slug.slice(categoryPrefix.length).split("/")[0]);
 
-        for (const entry of entries) {
-          if (!entry.slug.startsWith(categoryPrefix)) {
-            continue;
-          }
+  // Remove duplicates while preserving order
+  const uniqueSlugs = Array.from(new Set(slugs));
 
-          const relativePath = entry.slug.slice(categoryPrefix.length);
-          const slug = relativePath.split("/")[0];
-
-          if (!slug || articlesBySlug.has(slug)) {
-            continue;
-          }
-
-          const publishedAt = formatContentDateISO(entry.metadata.date);
-          if (!publishedAt) {
-            continue;
-          }
-
-          const authors = entry.metadata.authors.map((author) => author.name);
-
-          articlesBySlug.set(slug, {
-            title: entry.metadata.title,
-            description: entry.metadata.description ?? "",
-            date: publishedAt,
-            slug,
-            official: authors.some((author) => teams.has(author)),
-          });
-        }
-
-        return Array.from(articlesBySlug.values()).sort((a, b) =>
-          b.date.localeCompare(a.date)
+  // Process the article data in a single pass
+  const articles = await Promise.all(
+    uniqueSlugs.map(async (slug: string) => {
+      try {
+        // Import the metadata directly
+        const { metadata } = await import(
+          `@repo/contents/articles/${categoryName}/${slug}/${locale}.mdx`
         );
-      })
-    )
+
+        const parsedMetadata = ContentMetadataSchema.parse(metadata);
+
+        const authors: string[] = parsedMetadata.authors.map(
+          (author: { name: string }) => author.name
+        );
+
+        return {
+          title: parsedMetadata.title,
+          description: parsedMetadata.description || "",
+          date: formatISO(parsedMetadata.date),
+          slug,
+          official: authors.some((author) => teams.has(author)),
+        };
+      } catch {
+        // TODO: Add monitoring for missing articles
+        return null;
+      }
+    })
   );
+
+  // Filter out any null values and sort by date (newest first)
+  return articles
+    .filter((article) => article !== null)
+    .sort((a, b) => b.date.localeCompare(a.date));
 }

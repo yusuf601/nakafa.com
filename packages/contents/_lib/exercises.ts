@@ -1,17 +1,13 @@
 import { promises as fsPromises } from "node:fs";
 import nodePath from "node:path";
 import { getMDXSlugsForLocale } from "@repo/contents/_lib/cache";
-import { getExerciseContent } from "@repo/contents/_lib/exercises/content";
+import { getContent } from "@repo/contents/_lib/content";
 import { getFolderChildNames } from "@repo/contents/_lib/fs";
+import { getContentMetadataWithRaw } from "@repo/contents/_lib/metadata";
 import { resolveContentsDir } from "@repo/contents/_lib/root";
 import {
   type ChoicesValidationError,
   ExerciseLoadError,
-  type FileReadError,
-  type GitHubFetchError,
-  type InvalidPathError,
-  type MetadataParseError,
-  type ModuleLoadError,
 } from "@repo/contents/_shared/error";
 import type { ContentMetadata, Locale } from "@repo/contents/_types/content";
 import {
@@ -38,25 +34,22 @@ const EXERCISE_CONTENT_SEGMENTS = new Set(["_question", "_answer"]);
  * @param locale - Locale used to resolve the exercise content file
  * @param filePath - Exercise question or answer path relative to `packages/contents`
  * @param includeMDX - Whether to return the compiled MDX element as well
- * @returns Effect resolving to content metadata, raw source, and optional MDX
+ * @returns Promise resolving to content metadata, raw source, and optional MDX
  */
-function loadExerciseContent(
+async function loadExerciseContent(
   locale: Locale,
   filePath: string,
   includeMDX: boolean
-): Effect.Effect<
-  {
-    default?: React.ReactElement;
-    metadata: ContentMetadata;
-    raw: string;
-  },
-  | InvalidPathError
-  | FileReadError
-  | GitHubFetchError
-  | MetadataParseError
-  | ModuleLoadError
-> {
-  return getExerciseContent(locale, filePath, { includeMDX });
+): Promise<{
+  default?: React.ReactElement;
+  metadata: ContentMetadata;
+  raw: string;
+}> {
+  if (!includeMDX) {
+    return await Effect.runPromise(getContentMetadataWithRaw(locale, filePath));
+  }
+
+  return await Effect.runPromise(getContent(locale, filePath, { includeMDX }));
 }
 
 /**
@@ -274,33 +267,23 @@ function loadExercise(
 
     const [questionContent, answerContent, choicesData] = yield* Effect.all(
       [
-        loadExerciseContent(locale, questionPath, includeMDX).pipe(
-          Effect.mapError(
-            () =>
-              new ExerciseLoadError({
-                path: questionPath,
-                reason: "Failed to load question",
-              })
-          )
-        ),
-        loadExerciseContent(locale, answerPath, includeMDX).pipe(
-          Effect.mapError(
-            () =>
-              new ExerciseLoadError({
-                path: answerPath,
-                reason: "Failed to load answer",
-              })
-          )
-        ),
-        getRawChoices(choicesPath).pipe(
-          Effect.mapError(
-            () =>
-              new ExerciseLoadError({
-                path: choicesPath,
-                reason: "Failed to load choices",
-              })
-          )
-        ),
+        Effect.tryPromise({
+          try: () => loadExerciseContent(locale, questionPath, includeMDX),
+          catch: () =>
+            new ExerciseLoadError({
+              path: questionPath,
+              reason: "Failed to load question",
+            }),
+        }),
+        Effect.tryPromise({
+          try: () => loadExerciseContent(locale, answerPath, includeMDX),
+          catch: () =>
+            new ExerciseLoadError({
+              path: answerPath,
+              reason: "Failed to load answer",
+            }),
+        }),
+        getRawChoices(choicesPath),
       ],
       { concurrency: "unbounded" }
     );
@@ -354,24 +337,14 @@ export function getExerciseByNumber(
   ExerciseLoadError | ChoicesValidationError
 > {
   return Effect.gen(function* () {
-    const cleanPath = cleanSlug(filePath);
-    const allSlugs = getMDXSlugsForLocale(locale);
-    const exerciseNumberSegment = getExerciseQuestionNumbers(
-      allSlugs,
-      cleanPath
-    ).find(
-      (numberSegment) => Number.parseInt(numberSegment, 10) === exerciseNumber
-    );
-
-    if (!exerciseNumberSegment) {
-      return Option.none();
-    }
-
-    return yield* loadExercise(
-      exerciseNumberSegment,
-      cleanPath,
+    const exercises = yield* getExercisesContent({
       locale,
-      includeMDX
+      filePath,
+      includeMDX,
+    });
+
+    return Option.fromNullable(
+      exercises.find((ex: Exercise) => ex.number === exerciseNumber)
     );
   });
 }
